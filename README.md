@@ -18,8 +18,13 @@ quarto preview
 
 ## Content rules
 
-- Desensitized content only: no employer, no finance framing, no job-search signals.
-- Every number links to the script that produced it.
+- Desensitized content only: no employer, no work history, no job-search signals.
+- Finance is fine as a research topic (for example, notes on published papers about LLMs in
+  finance), but no investment advice and nothing about my own work.
+- Numbers from my own experiments link to the script that produced them. Numbers quoted from
+  papers cite the paper and its table or figure; redrawn figures link to their script.
+- A post may have a Chinese translation as `zh.qmd` next to `index.qmd`. Only `index.*` files
+  appear in the Writing listing, so each post is listed once.
 
 ## First-time setup
 
