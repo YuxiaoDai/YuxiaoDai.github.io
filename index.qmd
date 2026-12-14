@@ -27,4 +27,4 @@ exercises, and grades them.
 
 ## Writing
 
-See [Writing](writing.qmd). First long post planned for January 2027.
+See [Writing](writing.qmd).
