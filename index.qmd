@@ -13,11 +13,10 @@ about:
 
 Researcher with 7 years in statistical modeling and machine learning, based in New York.
 
-I am learning LLM post-training and evaluation in public. The questions I care about are
-statistical ones: is a score difference real or noise, did the model see the test set,
-and is the agent solving the task or gaming the grader.
+I am working on auto-research agents, agent OS, RL environments, and evaluations. The
+questions I care about are data leakage, overfitting, and agents that cheat on evals.
 
-Every number I publish comes from a script you can re-run.
+Every number from my own experiments comes from a script you can re-run.
 
 ## Projects
 
