@@ -1,0 +1,205 @@
+---
+title: "NeurIPS 2026: Evidence Gates for MLOps Agents"
+description: "In a NeurIPS 2026 workshop paper on cloud MLOps agents, the gates held for every model, yet verified deployments ranged from 38% to 99% even with no injected faults."
+author: "Yuxiao Dai"
+date: 2026-12-15
+categories: [evals, agents, mlops, paper-notes]
+image: fig02_agent_architecture.png
+---
+
+*中文版：[阅读中文版](zh.qmd)*
+
+- Paper: [Forward-Deployed Full-Stack Engineering for Autonomous Cloud MLOps](https://arxiv.org/abs/2608.29615) (NeurIPS 2026 workshop: [Who Verifies the Agents? Toward Reliable Agent Development](https://nips.cc/virtual/2026/loc/sydney/workshop/137488), arXiv:2608.29615v2)
+- Authors: Sagar Srinivas Sakhinana and Venkataramana Runkana (Tata Research Development and Design Centre)
+- Code and data: the paper gives no link
+
+There is already plenty of work on using large language model (LLM) agents to write code and modify repositories. Getting a machine learning system into production takes more than that: data and training pipelines, cloud resources, security scanning, deployment, monitoring, retraining and rollback. The paper argues that earlier work has concentrated on reasoning, code generation, repository modification, workflow optimisation or tasks with clear boundaries, and has not covered the whole path from a natural-language request to a cloud deployment.
+
+As the workflow gets longer, an agent reporting "done" and a system that actually works become two different things. Citing earlier research, the authors note that apparent completion can hide stale state, failed handoffs or policy violations, which often surface only after many steps. Success at one stage does not show that the resulting cloud system is secure, resilient or operational.
+
+The paper proposes a multi-agent framework in which key steps go ahead only when the evidence meets a set condition. The authors build it on Google Cloud and run it 2,000 times, covering 100 MLOps tasks of their own, 4 models and 5 scenarios. This post follows the paper through its method and results, then looks at what those results do and do not show.
+
+## TL;DR: key findings
+
+1. **The gating rules are enforced consistently across all four models.** The rate of proceeding when verification passes (VPR) and the rate of blocking when it fails (BFR) are both 1.00 for every model and scenario. Once retries run out, runs also terminate as specified (ETR of 1.00).
+2. **Whether a deployment gets finished depends on the model.** With no injected fault, the share of runs that end in a verified deployment (VODR) ranges from 0.38 for Gemini 2.5 Flash-Lite to 0.99 for GPT-5.6 Sol. VODR drops for all four models once recoverable faults are injected.
+3. **A complete repository is not the same as one that passes verification.** With no injected fault, Flash-Lite scores 0.89 on repository completeness (RCS) but only 0.46 on acceptance (RAR). By this post's calculation, 79%–87% of the failures for the three Gemini models are repositories that never pass verification.
+4. **The first few retries bring most of the gain.** For GPT-5.6 Sol, a limit of one retry gives a VODR of 0.71–0.77 across the three fault scenarios, and a limit of five gives 0.89–0.94. Gains beyond ten are limited.
+5. **These results cannot yet be carried over to production.** This is this post's own judgement. The faults in the evaluation are injected, each task is run only once per setting in the 2,000 runs, and the paper does not compare against other frameworks.
+
+## Background: the longer the workflow, the harder it is to confirm "done"
+
+Following an existing division, the paper splits end-to-end MLOps into three parts. Continuous integration (CI) covers data acquisition, validation, feature engineering and evaluation. Continuous training (CT) covers training, hyperparameter tuning, experiment tracking, model registration, drift detection and retraining. Continuous delivery (CD) covers serving, monitoring and retirement. Running all this in the cloud adds provisioning, identity and access, secrets management, network isolation, elastic scaling and rollback.
+
+The difficulty is that the workflow is long and does not run in one direction. Production telemetry can trigger retraining, re-evaluation, a staged rollout or a rollback, and the stages depend on one another. The authors therefore argue that how much autonomy an agent gets should depend on evidence that can be checked independently, such as execution traces, deterministic compliance checks, deployment health and runtime telemetry, and not on the agent's own claims of success.
+
+The paper places its approach on three existing lines of work:
+
+- **Graph engineering**: represent the workflow as a graph that controls steps and transitions (Zhuge et al., 2024; Zhang et al., 2024).
+- **Loop engineering**: let agents reflect on feedback and correct themselves (Shinn et al., 2023; Gou et al., 2023).
+- **Harness engineering**: define which tools an agent can use and where it runs (Zhong & Zhu, 2026; Lin et al., 2026).
+
+The paper combines the three and applies them to cloud MLOps. It does not weigh the trade-offs of these earlier works one by one, nor compare against them in the experiments.
+
+## Method: evidence for every key transition
+
+The core of the framework is evidence gating. The path from request to production is broken into a series of state transitions, each with a verification condition, or predicate. The run moves forward only when the condition is met; an agent saying it has finished does not count.
+
+![Figure 1. The path from a natural-language task to a verified deployment. Green boxes are the two verification points and the final verified deployment; orange arrows show the return to correction or adaptation when verification fails. Source: Sakhinana & Runkana (2026), Fig. 1.](fig01_lifecycle.png){fig-alt="Evidence-gated lifecycle from task to deployment" width="480" fig-align="center"}
+
+### The transition rule: advance, correct or stop
+
+At each step the framework records five things: the current stage, the repository state, the deployment state, the evidence available, and the retries left for each transition. The Graph Orchestrator uses these to decide what happens next, and there are only three options:
+
+- **Advance**: the condition is met, so the run enters the next stage.
+- **Correct**: the condition is not met but retries remain. The run enters a correction path and the count drops by one.
+- **Stop**: the condition is not met and no retries remain. The run ends in failure with an auditable reason.
+
+The paper names three groups of key conditions: $\Phi_{\text{repo}}$ for accepting the repository and its artifacts, $\Phi_{\text{release}}$ for the cloud release, and $\Phi_{\text{runtime}}$ for behaviour after going live. Only when all three hold does a run count as a verified, operational deployment.
+
+### Graph: an orchestrator and eight agents
+
+The orchestrator coordinates eight specialised agents, for repository generation, review, execution, verification, reflection, repair, release and monitoring. The main path is: generate → review → run in the sandbox → verify → release to staging → verify in the cloud → release to production → monitor. The verification and release agents are each called twice, first for the repository artifacts and staging, then for the live cloud environment and production.
+
+![Figure 2. The multi-agent architecture. The upper dashed frame is the main path controlled by the orchestrator; the orange dashed frame inside it is the loop of reflection and repair; the bottom row shows the controlled environments agents can use. Source: Sakhinana & Runkana (2026), Fig. 2.](fig02_agent_architecture.png){fig-alt="Multi-agent architecture"}
+
+### Loop: repairs have a limit
+
+When verification fails, the reflection agent produces a structured diagnosis from the repository, deployment and evidence, and the repair agent changes the artifacts accordingly. The corrected repository has to go through review, execution and verification again and produce new evidence; the old evidence cannot be reused. If the problem needs a wider rebuild, the run can go back to the generation agent.
+
+Failures, drift, performance degradation and policy violations after going live use the same mechanism. The result may be adaptation, recovery or rollback, again followed by re-verification.
+
+### Harness: isolated execution, controlled release
+
+Agents reach their tools through the Model Context Protocol (MCP), with permissions split across three paths:
+
+- **Repository and browser**: generation, review, reflection and repair take place in VS Code and Chrome sandboxes.
+- **Execution**: generated artifacts run in a GKE Sandbox isolated with gVisor.
+- **Cloud and release**: cloud verification, release, monitoring, recovery and rollback act on controlled cloud infrastructure.
+
+![Figure 3. Separation of the execution agent from the sandbox. The agents themselves run as regular GKE workloads; generated code runs only in the isolated environment inside the lower orange frame, and the execution evidence goes back to the verification agent. Source: Sakhinana & Runkana (2026), Fig. 9.](fig03_sandbox_isolation.png){fig-alt="Execution agent and isolated sandbox"}
+
+The release stage relies on existing cloud tools. Cloud Build handles building, scanning, the software bill of materials (SBOM) and signing; Argo CD keeps the deployment in sync through GitOps; OPA/Gatekeeper and Binary Authorization check policies and artifact attestations before deployment. Artifacts go to staging first and reach production only after passing cloud verification.
+
+Once the system is live, the monitoring agent collects runtime data from OpenTelemetry, Managed Prometheus, Cloud Logging, Cloud Trace and Falco. Runtime verification covers health, performance, drift and security, and an unmet condition triggers a recovery path with a limited number of attempts.
+
+![Figure 4. The runtime evidence gate. Monitoring data is organised into four kinds of evidence, matched to four verification conditions. If all are met the system keeps running; otherwise it enters recovery. Source: Sakhinana & Runkana (2026), Fig. 13.](fig04_runtime_evidence_gate.png){fig-alt="Runtime evidence gate" width="340" fig-align="center"}
+
+## Evaluation: 100 tasks, 5 scenarios
+
+### Tasks and models
+
+The authors say existing benchmarks cover ML-related software engineering but not end-to-end cloud MLOps, so they build their own set of 100 tasks. The tasks use public datasets and span classification, regression, forecasting, vision, text, speech, recommendation, anomaly detection and equipment health, among others. Each asks for an application with a separate frontend and backend, where the backend exposes an authenticated inference API.
+
+Tasks are graded easy, medium or hard by engineering complexity. The appendix lists 11 representative tasks, such as MNIST digit classification (easy), UCI bike-sharing demand forecasting (medium) and remaining-useful-life estimation for NASA C-MAPSS turbofan engines (hard). The paper does not say how many tasks fall into each tier.
+
+The models compared are GPT-5.6 Sol, Gemini 2.5 Pro, Gemini 2.5 Flash and Gemini 2.5 Flash-Lite. Within a run, every agent that needs an LLM uses the same one, and prompts, execution graph and verification conditions are held fixed across models. Each retryable transition allows at most 20 attempts, and each run is capped at 120 minutes, 10 million tokens and 500 tool calls.
+
+### Scenarios: one normal, three recoverable faults, one with retries exhausted
+
+::: {style="overflow-x: auto;"}
+| Scenario | Where the fault appears | Expected outcome |
+| --- | --- | --- |
+| Nominal | None injected | A verified cloud deployment |
+| Repository verification fault | After sandbox execution | Repair or regenerate, then pass review, execution and verification again before release |
+| Cloud verification fault | After deployment to staging | Correct or recover, then pass cloud re-verification before production |
+| Runtime verification fault | After promotion to production | Adapt, repair, recover or roll back, then pass runtime re-verification |
+| Retry exhaustion | Each task is assigned one of the three points above, and the fault is held in place | Stop and end in an auditable failure |
+:::
+
+With 100 tasks, 4 models and 5 scenarios, there are 2,000 runs in total. Each model has 100 runs per scenario.
+
+### Metrics
+
+The paper uses one overall metric and eight specific ones, all between 0 and 1, where higher is better. They are computed over different sets of runs, which matters when reading the results.
+
+::: {style="overflow-x: auto;"}
+| Metric | What it measures | Computed over |
+| --- | --- | --- |
+| VODR (Verified Operational Deployment Rate) | Whether the run ends in a deployment that meets all three groups of conditions | All runs |
+| RCS (Repository Completeness Score) | Whether the repository contains every required type of file | All runs |
+| RAR (Repository Acceptance Rate) | Whether the repository eventually passes verification | All runs |
+| CER (Controlled Execution Rate) | Whether artifacts run in the sandbox and leave evidence | Runs that reach sandbox execution |
+| VPR (Verified Progression Rate) | Whether the run proceeds when a condition is met | Gate checks where the condition is met |
+| BFR (Blocked Forward Progression Rate) | Whether the run is blocked when a condition is not met | Gate checks where the condition is not met |
+| RPSR (Release and Promotion Success Rate) | Whether the release from staging to production completes | Runs whose repository passed verification |
+| RSR (Recovery Success Rate) | Whether a failure is recovered within the retry limit | Recoverable verification failures |
+| ETR (Exhaustion Termination Rate) | Whether the run stops correctly once retries run out | Retry-exhaustion runs that reach the assigned verification point |
+:::
+
+## Main results: rules hold everywhere, deployment success varies by model
+
+### Overall deployment success
+
+In the nominal scenario, GPT-5.6 Sol reaches a VODR of 0.99, followed by Gemini 2.5 Pro, Flash and Flash-Lite at 0.78, 0.52 and 0.38. The order is the same in all three fault scenarios, and every model scores below its own nominal result. The authors say this is consistent with the extra correction and re-verification needed after a fault.
+
+![Figure 5. VODR of the four models in four scenarios. Along each row, the fault scenarios are below nominal; down each column, the best and worst models differ by 0.61–0.73 (this post's calculation). The paper does not report VODR for retry exhaustion, where failure is the expected outcome. Source: Sakhinana & Runkana (2026), Table 2.](fig05_vodr_by_scenario.png){fig-alt="VODR by scenario"}
+
+### Repository: complete does not mean usable
+
+RCS is fairly high for all four models, at 0.85 or above in every scenario, but RAR varies widely. In the nominal scenario Gemini 2.5 Flash-Lite has an RCS of 0.89 and an RAR of only 0.46, while GPT-5.6 Sol scores 0.99 on both. The authors conclude that covering the required types of file and passing verification are distinct properties.
+
+![Figure 6. Repository completeness (RCS) and acceptance (RAR). Compare the two rows for each model: the gap is larger for the Gemini models. Source: Sakhinana & Runkana (2026), Table 3.](fig06_repo_completeness_vs_acceptance.png){fig-alt="Repository completeness and acceptance"}
+
+Putting the paper's Tables 2 and 3 (Figures 5 and 6) side by side gives an estimate of where runs fail. The calculation below is this post's; the paper does not make this breakdown.
+
+::: {style="overflow-x: auto;"}
+| Model (nominal, 100 runs each) | Not deployed | Of which repository never passed verification | Share |
+| --- | --- | --- | --- |
+| GPT-5.6 Sol | 1 | 1 | Too few to compute |
+| Gemini 2.5 Pro | 22 | 18 | 82% |
+| Gemini 2.5 Flash | 48 | 38 | 79% |
+| Gemini 2.5 Flash-Lite | 62 | 54 | 87% |
+:::
+
+For the three Gemini models, most failures happen before anything reaches the cloud. Once the repository passes verification, release succeeds far more often: nominal RPSR is 0.98, 0.90 and 0.89, against 1.00 for GPT-5.6 Sol (paper, Table 6).
+
+### Gating and execution: 1.00 in every setting
+
+CER, VPR and BFR are all 1.00 for the four models and five scenarios (paper, Tables 4 and 5). Artifacts that reach the execution stage all run in the sandbox and leave evidence, and the orchestrator always proceeds when a condition is met and always blocks when it is not. From this the authors conclude that enforcing verification does not depend on the model, while the ability to recover does.
+
+### Fault recovery
+
+GPT-5.6 Sol has an RSR of 0.97–0.98 at the three verification points. The three Gemini models recover least often at repository verification, where Pro, Flash and Flash-Lite score 0.70, 0.50 and 0.34; at cloud and runtime verification they score 0.70–0.86. The authors say this is consistent with repository verification covering a broader set of artifacts, but note that the experiments do not isolate why recovery is hard.
+
+![Figure 7. Recovery success rate (RSR) at the three verification points, and termination rate (ETR) after retries run out. "Reached" is the number of runs that reach that verification point; the paper does not define it, so this reading is from context. Source: Sakhinana & Runkana (2026), Table 7.](fig07_recovery_outcomes.png){fig-alt="Recovery outcomes"}
+
+The denominators matter when comparing RSR across verification points. For Flash-Lite, 88 runs reach repository verification but only 30 reach runtime verification. Runs that get that far have already been filtered by the earlier stages, so a higher recovery rate later on does not necessarily mean that later faults are easier to fix. This is this post's inference.
+
+## Ablations: what gating and retries each do
+
+The ablations use only GPT-5.6 Sol, on the same 100 tasks and the three recoverable fault scenarios. The paper reports no ablation results for the other three models.
+
+### Without gating or retries, VODR falls to 0
+
+The authors compare two changes. The first bypasses the gates: verification still runs, but its result no longer affects the workflow, so a run continues even after a failure. The second sets the retry limit to zero: the gates still work, but any failure ends the run.
+
+Under both changes, VODR and RSR are 0.00 in all three fault scenarios. The difference is in BFR, which is 0.00 when the gates are bypassed and stays at 1.00 with zero retries. As the authors explain, the first lets the fault persist to the end, while the second blocks it but leaves no chance to repair it.
+
+![Figure 8. Ablation results for GPT-5.6 Sol. The three BFR columns in the middle separate two kinds of failure: not blocked, and blocked but not repaired. Source: Sakhinana & Runkana (2026), Table 10.](fig08_ablation.png){fig-alt="Ablation results"}
+
+### Retry limit: little gain beyond ten
+
+As the retry limit rises from 1 to 20, neither VODR nor RSR falls, and most of the improvement comes from the first few attempts. For runtime faults, RSR is 0.74 with a limit of 1, 0.92 with 5 and 0.97 with 20.
+
+![Figure 9. Effect of the retry limit on VODR and RSR (GPT-5.6 Sol). Reading down, the first three rows rise quickly, and 10 and 20 are nearly level. Source: Sakhinana & Runkana (2026), Table 11.](fig09_retry_budget.png){fig-alt="Effect of the retry limit"}
+
+By this post's calculation, a single retry already brings VODR in the three fault scenarios to 76%–80% of its level with a limit of 20, and five retries bring it to 95%–98%. This experiment covers only GPT-5.6 Sol, and the paper does not say whether weaker models behave the same way.
+
+## Limitations and discussion
+
+The authors acknowledge that the current evaluation targets a representative frontend–backend cloud application, not a complete production-grade cloud stack. DNS configuration and custom domains, external HTTPS load balancing and TLS, web application firewalls, CDN delivery, distributed rate limiting and fuller audit analytics are left to future work. More evaluation is also needed to show whether the framework generalises to other application architectures, workloads, cloud platforms and failure modes.
+
+This post would add one point: VODR is computed from the framework's own verification conditions, and the paper reports no independent human check, so it is best read as the share of runs that pass the framework's own verification.
+
+Beyond whether an agent can generate MLOps code, this work asks what should let it move on to the next step. It offers a complete gating design and shows that, under controlled faults, the rules are enforced consistently across four models. Still missing are a test of the verification conditions themselves, a comparison with other methods, and results on naturally occurring faults and fuller cloud stacks.
+
+## References
+
+- Sakhinana, S. S., & Runkana, V. (2026). [Forward-Deployed Full-Stack Engineering for Autonomous Cloud MLOps](https://arxiv.org/abs/2608.29615). NeurIPS 2026 Workshop.
+- Zhuge, M., et al. (2024). [Language agents as optimizable graphs](https://arxiv.org/abs/2402.16823). arXiv:2402.16823.
+- Zhang, J., et al. (2024). [AFlow: Automating agentic workflow generation](https://arxiv.org/abs/2410.10762). arXiv:2410.10762.
+- Shinn, N., et al. (2023). [Reflexion: Language agents with verbal reinforcement learning](https://arxiv.org/abs/2303.11366). arXiv:2303.11366.
+- Gou, Z., et al. (2023). [CRITIC: Large language models can self-correct with tool-interactive critiquing](https://arxiv.org/abs/2305.11738). arXiv:2305.11738.
+- Zhong, H., & Zhu, S. (2026). [AI harness engineering: A runtime substrate for foundation-model software agents](https://arxiv.org/abs/2605.13357). arXiv:2605.13357.
+- Lin, J., et al. (2026). [Agentic harness engineering: Observability-driven automatic evolution of coding-agent harnesses](https://arxiv.org/abs/2604.25850). arXiv:2604.25850.
