@@ -1,0 +1,206 @@
+---
+title: "NeurIPS 2026：用证据门控约束 MLOps agent"
+description: "一篇 NeurIPS 2026 workshop 论文用证据门控约束云端 MLOps agent：门控规则在各模型上执行一致，但无故障时的部署成功率仍因模型从 38% 到 99% 不等。"
+author: "Yuxiao Dai"
+date: 2026-12-15
+categories: [evals, agents, mlops, paper-notes]
+image: fig02_agent_architecture.png
+lang: zh
+---
+
+*English version: [read in English](index.qmd)*
+
+- 论文：[Forward-Deployed Full-Stack Engineering for Autonomous Cloud MLOps](https://arxiv.org/abs/2608.29615)（NeurIPS 2026 workshop：[Who Verifies the Agents? Toward Reliable Agent Development](https://nips.cc/virtual/2026/loc/sydney/workshop/137488)，arXiv:2608.29615v2）
+- 作者：Sagar Srinivas Sakhinana、Venkataramana Runkana（Tata Research Development and Design Centre）
+- 代码与数据：论文没有给出链接
+
+用大语言模型（LLM）agent 写代码、改代码库，已经有不少研究。但一个机器学习系统要真正上线，还需要数据和训练流水线、云资源、安全扫描、部署、监控、重训和回滚。论文认为，以往工作主要集中在推理、代码生成、代码库修改、工作流优化或边界明确的任务上，没有覆盖从一句自然语言需求到云端部署的完整过程。
+
+流程变长以后，agent 报告「已完成」和系统确实可用就成了两回事。作者援引已有研究指出，表面上的完成可能掩盖过期的状态、失败的交接或违反策略的操作，这些问题往往要到多步执行之后才会暴露。某一个阶段成功，也不能说明最后的云端系统是安全、可靠、可运行的。
+
+这篇论文提出了一个多 agent 框架，规定关键步骤只有在证据满足条件时才能继续。作者在 Google Cloud 上实现了它，并用 100 个自己构建的 MLOps 任务、4 个模型和 5 种场景做了 2,000 次运行。本文按论文的顺序介绍方法和结果，再讨论这些结果能说明什么、还不能说明什么。
+
+## TL;DR：核心观点
+
+1. **门控规则在四个模型上都得到一致执行。** 验证通过时放行的比例（VPR）和验证不通过时拦截的比例（BFR），在所有模型和场景下都是 1.00。重试次数用尽后，运行也都按规则终止（ETR 为 1.00）。
+2. **能否完成部署，取决于用哪个模型。** 在无故障场景下，最终得到已验证部署的比例（VODR）从 Gemini 2.5 Flash-Lite 的 0.38 到 GPT-5.6 Sol 的 0.99。注入可恢复的故障后，四个模型的 VODR 都下降。
+3. **代码库文件齐全，不等于能通过验证。** 无故障时，Flash-Lite 的代码库完整度（RCS）是 0.89，通过验证的比例（RAR）只有 0.46。按本文的计算，三个 Gemini 模型的失败有 79%–87% 发生在代码库没有通过验证这一步。
+4. **前几次重试带来大部分收益。** 以 GPT-5.6 Sol 为例，重试上限为 1 次时，三种故障场景的 VODR 是 0.71–0.77；上限为 5 次时是 0.89–0.94。超过 10 次后提升有限。
+5. **这些结果还不能直接外推到生产环境。** 这是本文的判断。评测中的故障是人为注入的，2,000 次运行里每个任务在每种设定下只跑一次，论文也没有和其他框架比较。
+
+## 背景：流程越长，「完成」越难确认
+
+论文沿用已有的划分，把端到端的 MLOps 分成三部分：持续集成（CI）负责数据获取、校验、特征工程和评估；持续训练（CT）负责训练、调参、实验跟踪、模型注册、漂移（drift）检测和重训；持续交付（CD）负责上线服务、监控和下线。放到云上，还要加上资源创建、身份与权限、密钥管理、网络隔离、弹性伸缩和回滚。
+
+难点在于这个流程既长又不是单向的。生产环境的监控数据可能触发重训、重新评估、分阶段发布或回滚，各阶段互相依赖。作者因此主张，agent 能获得多大的自主权，应该取决于可独立核验的证据，比如执行记录、确定性的合规检查、部署健康状态和运行时监控数据，而不是 agent 自己报告的成功。
+
+论文把自己的做法放在三条已有的研究线上：
+
+- **Graph engineering**：把工作流表示成图，由图来控制步骤和转移（Zhuge et al., 2024；Zhang et al., 2024）。
+- **Loop engineering**：让 agent 根据反馈反思和修正（Shinn et al., 2023；Gou et al., 2023）。
+- **Harness engineering**：规定 agent 能用哪些工具、在什么环境里运行（Zhong & Zhu, 2026；Lin et al., 2026）。
+
+论文的做法是把三者合在一起，用来处理云端 MLOps。它没有逐一比较这些工作的取舍，也没有在实验中和它们对比。
+
+## 方法：每次关键转移都要有证据
+
+框架的核心是证据门控（evidence gating）。从需求到上线的过程被拆成一串状态转移，每次转移都带有一个验证条件（predicate）。条件满足才能前进，agent 说自己完成了不算数。
+
+![图 1　从自然语言任务到已验证部署的流程。绿色方框是两处验证和最终的已验证部署；橙色箭头表示验证不通过时退回修正或适配。来源：Sakhinana & Runkana (2026) 图 1。](fig01_lifecycle.png){fig-alt="证据门控的端到端流程" width="480" fig-align="center"}
+
+### 转移规则：前进、修正或终止
+
+框架在每一步记录五项内容：当前所处阶段、代码库状态、部署状态、已有证据，以及每个转移剩余的重试次数。编排器（Graph Orchestrator）据此决定下一步，只有三种可能：
+
+- **前进**：验证条件满足，进入下一阶段。
+- **修正**：条件不满足，但还有重试次数。进入修正流程，次数减一。
+- **终止**：条件不满足，次数也已用完。运行以失败结束，并留下可审计的原因。
+
+论文给三组关键条件起了名字：$\Phi_{\text{repo}}$ 对应代码库和产物验收，$\Phi_{\text{release}}$ 对应云端发布，$\Phi_{\text{runtime}}$ 对应上线后的运行状态。三者都满足，才算得到一个已验证、在运行的部署。
+
+### 图：编排器与八个 agent
+
+编排器调度八个专门的 agent，分别负责代码库生成、审查、执行、验证、反思、修复、发布和监控。主路径是：生成 → 审查 → 沙箱执行 → 验证 → 发布到 staging → 云端验证 → 发布到生产 → 监控。验证 agent 和发布 agent 各被调用两次，第一次针对代码库产物和 staging，第二次针对真实云环境和生产。
+
+![图 2　多 agent 架构。上方虚线框是编排器控制的主路径，其中橙色虚线框是反思和修复组成的循环，底部是 agent 能使用的受控环境。来源：Sakhinana & Runkana (2026) 图 2。](fig02_agent_architecture.png){fig-alt="多 agent 架构"}
+
+### 循环：修复次数有上限
+
+验证失败时，反思 agent 先根据代码库、部署和证据给出结构化诊断，修复 agent 再据此修改产物。改完的代码库要重新经过审查、执行和验证，产生新的证据，不能沿用旧的。如果问题需要更大范围的重建，可以退回到生成 agent。
+
+上线后的故障、漂移、性能下降或违反策略也走同一套机制。结果可能是适配、恢复或回滚，之后同样要重新验证。
+
+### Harness：隔离执行，受控发布
+
+Agent 通过 Model Context Protocol（MCP）访问工具，权限分成三条路径：
+
+- **代码库与浏览器**：生成、审查、反思和修复在 VS Code 和 Chrome 沙箱里进行。
+- **执行**：生成的产物在带 gVisor 隔离的 GKE Sandbox 里运行。
+- **云与发布**：云端验证、发布、监控、恢复和回滚在受控的云资源上进行。
+
+![图 3　执行 agent 与沙箱的分离。agent 本身作为普通 GKE 工作负载运行，生成的代码只在下方橙色框内的隔离环境中执行，执行证据再交回验证 agent。来源：Sakhinana & Runkana (2026) 图 9。](fig03_sandbox_isolation.png){fig-alt="执行 agent 与隔离沙箱"}
+
+发布环节使用一组现成的云工具。Cloud Build 负责构建、扫描、生成软件物料清单（SBOM）和签名，Argo CD 按 GitOps 方式同步部署状态，OPA/Gatekeeper 和 Binary Authorization 在部署前检查策略与产物证明（attestation）。产物先进入 staging，通过云端验证后才能进入生产。
+
+上线之后，监控 agent 从 OpenTelemetry、Managed Prometheus、Cloud Logging、Cloud Trace 和 Falco 收集运行时数据。运行时验证分成健康、性能、漂移和安全四项，条件不满足时会触发有次数上限的恢复流程。
+
+![图 4　运行时证据门控。监控数据先整理成四类证据，再对应四个验证条件；全部满足则继续运行，否则进入恢复流程。来源：Sakhinana & Runkana (2026) 图 13。](fig04_runtime_evidence_gate.png){fig-alt="运行时证据门控" width="340" fig-align="center"}
+
+## 评测设计：100 个任务，5 种场景
+
+### 任务与模型
+
+作者认为，已有基准覆盖了与 ML 相关的软件工程任务，但没有覆盖端到端的云端 MLOps，所以自己构建了 100 个任务。任务基于公开数据集，涉及分类、回归、预测、视觉、文本、语音、推荐、异常检测和设备健康等应用。每个任务都要求做出一个前后端分离的应用，后端提供需要认证的推理接口。
+
+任务按工程复杂度分为易、中、难三档。论文在附录列出了 11 个代表性任务，例如 MNIST 手写数字识别（易）、UCI 共享单车需求预测（中）和 NASA C-MAPSS 涡扇发动机剩余寿命估计（难）。论文没有给出每一档的任务数量。
+
+参与比较的模型有 GPT-5.6 Sol、Gemini 2.5 Pro、Gemini 2.5 Flash 和 Gemini 2.5 Flash-Lite。同一次运行中，所有需要 LLM 的 agent 都用同一个模型，提示词、执行图和验证条件在模型之间保持不变。每个可重试的转移最多重试 20 次，每次运行限时 120 分钟，上限为 1,000 万 token 和 500 次工具调用。
+
+### 场景：一种正常，三种可恢复故障，一种用尽重试
+
+::: {style="overflow-x: auto;"}
+| 场景 | 故障出现的位置 | 预期结果 |
+| --- | --- | --- |
+| 无故障 | 不注入 | 得到已验证的云端部署 |
+| 代码库验证故障 | 沙箱执行之后 | 修复或重新生成，重新审查、执行和验证后才能发布 |
+| 云端验证故障 | 部署到 staging 之后 | 修正或恢复，云端复验通过后才能进入生产 |
+| 运行时验证故障 | 进入生产之后 | 适配、修复、恢复或回滚，再通过运行时复验 |
+| 重试用尽 | 每个任务固定对应上面三个验证点之一，故障一直保持 | 停止前进，以可审计的失败结束 |
+:::
+
+100 个任务、4 个模型和 5 种场景组合起来，一共是 2,000 次运行。每个模型在每种场景下各有 100 次。
+
+### 指标
+
+论文用一个总指标和八个分项指标，取值都在 0 到 1 之间，越高越好。各指标的计算范围不同，阅读结果时需要留意。
+
+::: {style="overflow-x: auto;"}
+| 指标 | 衡量什么 | 计算范围 |
+| --- | --- | --- |
+| VODR（Verified Operational Deployment Rate） | 最终是否得到三组条件都满足的部署 | 全部运行 |
+| RCS（Repository Completeness Score） | 代码库是否包含各类必需文件 | 全部运行 |
+| RAR（Repository Acceptance Rate） | 代码库最终是否通过验证 | 全部运行 |
+| CER（Controlled Execution Rate） | 产物是否在沙箱中执行并留下证据 | 到达沙箱执行的运行 |
+| VPR（Verified Progression Rate） | 条件满足时是否放行 | 条件满足的门控判断 |
+| BFR（Blocked Forward Progression Rate） | 条件不满足时是否拦截 | 条件不满足的门控判断 |
+| RPSR（Release and Promotion Success Rate） | 是否完成从 staging 到生产的发布 | 代码库已通过验证的运行 |
+| RSR（Recovery Success Rate） | 失败后能否在重试上限内恢复 | 可恢复的验证失败 |
+| ETR（Exhaustion Termination Rate） | 重试用尽后是否正确终止 | 重试用尽场景中到达指定验证点的运行 |
+:::
+
+## 主要结果：规则执行一致，部署成功率因模型而异
+
+### 总体部署成功率
+
+无故障场景下，GPT-5.6 Sol 的 VODR 是 0.99，Gemini 2.5 Pro、Flash 和 Flash-Lite 依次是 0.78、0.52 和 0.38。三种故障场景下，这个排序不变，四个模型的数值都低于各自的无故障结果。作者认为，这与故障出现后需要额外的修正和重新验证相符。
+
+![图 5　四个模型在四种场景下的 VODR。先看每一行，故障场景都低于无故障（Nominal）；再看每一列，最高和最低的模型相差 0.61–0.73（本文计算）。重试用尽场景的预期结果就是失败，所以论文没有报告它的 VODR。来源：Sakhinana & Runkana (2026) 表 2。](fig05_vodr_by_scenario.png){fig-alt="各场景下的 VODR"}
+
+### 代码库：文件齐全不等于能用
+
+四个模型的 RCS 都比较高，所有场景下都不低于 0.85，但 RAR 差别很大。无故障时，Gemini 2.5 Flash-Lite 的 RCS 是 0.89，RAR 只有 0.46；GPT-5.6 Sol 两项都是 0.99。作者据此指出，包含所需的文件类别和通过验证是两种不同的性质。
+
+![图 6　代码库完整度（RCS）与通过率（RAR）。对比同一模型的上下两行，两者的差距在 Gemini 模型上更大。来源：Sakhinana & Runkana (2026) 表 3。](fig06_repo_completeness_vs_acceptance.png){fig-alt="代码库完整度与通过率"}
+
+把论文表 2 和表 3（即图 5 和图 6）放在一起，可以估算失败发生在哪一步。以下为本文的计算，论文没有做这个拆分。
+
+::: {style="overflow-x: auto;"}
+| 模型（无故障，各 100 次） | 未完成部署 | 其中代码库未通过验证 | 占比 |
+| --- | --- | --- | --- |
+| GPT-5.6 Sol | 1 | 1 | 次数太少，不计算 |
+| Gemini 2.5 Pro | 22 | 18 | 82% |
+| Gemini 2.5 Flash | 48 | 38 | 79% |
+| Gemini 2.5 Flash-Lite | 62 | 54 | 87% |
+:::
+
+对三个 Gemini 模型来说，大部分失败发生在上云之前。一旦代码库通过验证，后面的发布成功率就高得多：无故障时 RPSR 分别是 0.98、0.90 和 0.89，GPT-5.6 Sol 是 1.00（论文表 6）。
+
+### 门控与执行：所有设定下都是 1.00
+
+CER、VPR 和 BFR 在四个模型、五种场景下全部是 1.00（论文表 4 和表 5）。也就是说，到达执行阶段的产物都在沙箱里运行并留下了证据；条件满足时编排器都会放行，不满足时都会拦截。作者由此认为，验证规则的执行不依赖模型，恢复能力则依赖模型。
+
+### 故障恢复
+
+GPT-5.6 Sol 在三个验证点的 RSR 是 0.97–0.98。三个 Gemini 模型在代码库验证点的恢复率最低，Pro、Flash 和 Flash-Lite 分别是 0.70、0.50 和 0.34；在云端和运行时验证点则是 0.70–0.86。作者认为，这与代码库验证涉及的产物范围更广相符，但也说明实验没有单独分离出恢复困难的原因。
+
+![图 7　三个验证点的恢复成功率（RSR）和重试用尽后的终止率（ETR）。Reached 是到达对应验证点的运行次数，论文没有单独给出定义，这里按上下文理解。来源：Sakhinana & Runkana (2026) 表 7。](fig07_recovery_outcomes.png){fig-alt="故障恢复结果"}
+
+比较不同验证点的 RSR 时要看分母。以 Flash-Lite 为例，到达代码库验证点的有 88 次，到达运行时验证点的只有 30 次。能走到后面的运行已经通过了前面的筛选，所以后段的恢复率更高，不一定说明后段的故障更容易修。这一点是本文的推断。
+
+## 消融实验：门控与重试各起什么作用
+
+消融只用 GPT-5.6 Sol，在同样的 100 个任务和三种可恢复故障场景下进行。论文没有报告其他三个模型的消融结果。
+
+### 关掉门控或重试，VODR 都降到 0
+
+作者比较了两种改动。第一种是绕过门控：验证照常进行，但结果不再影响流程，失败了也继续往下走。第二种是把重试次数设为零：门控仍然有效，但一旦失败就直接终止。
+
+两种改动下，三种故障场景的 VODR 和 RSR 都是 0.00。区别在 BFR：绕过门控时是 0.00，重试为零时仍是 1.00。作者的解释是，前者让故障一直留到最后，后者把故障拦住了，但没有机会修复。
+
+![图 8　GPT-5.6 Sol 的消融结果。重点看中间三列 BFR，它区分了「没有拦截」和「拦截了但不修复」两种失败。来源：Sakhinana & Runkana (2026) 表 10。](fig08_ablation.png){fig-alt="消融结果"}
+
+### 重试次数：10 次之后收益有限
+
+重试上限从 1 次增加到 20 次，VODR 和 RSR 都没有下降，提升主要出现在前几次。以运行时故障为例，RSR 在上限为 1 次时是 0.74，5 次时是 0.92，20 次时是 0.97。
+
+![图 9　重试上限对 VODR 和 RSR 的影响（GPT-5.6 Sol）。从上往下看，前三行增长快，10 次和 20 次之间几乎持平。来源：Sakhinana & Runkana (2026) 表 11。](fig09_retry_budget.png){fig-alt="重试上限的影响"}
+
+按本文的计算，只允许重试 1 次时，三种故障场景的 VODR 已经达到上限为 20 次时的 76%–80%；允许 5 次时达到 95%–98%。这组实验只覆盖了 GPT-5.6 Sol，论文没有说明能力较弱的模型是否也是这样。
+
+## 局限与讨论
+
+作者承认，目前的评测针对一个有代表性的前后端云应用，不是完整的生产级云架构。DNS 配置与自定义域名、外部 HTTPS 负载均衡和 TLS、Web 应用防火墙、CDN、分布式限流以及更全面的审计分析，都留到后续工作。框架能否推广到其他应用架构、工作负载、云平台和故障类型，也需要更多评测。
+
+本文补充一点：VODR 是按框架自己的验证条件计算的，论文没有报告独立的人工核对，因此更适合理解为「通过框架自身验证的比例」。
+
+这篇工作关心的不只是 agent 能不能生成一套 MLOps 代码，还有它凭什么可以进入下一步。它给出了一套完整的门控设计，并表明在受控故障下，这套规则在四个模型上都能一致执行。还缺的是对验证条件本身的检验、与其他方法的比较，以及在自然出现的故障和更完整的云架构上的结果。
+
+## 参考资料
+
+- Sakhinana, S. S., & Runkana, V. (2026). [Forward-Deployed Full-Stack Engineering for Autonomous Cloud MLOps](https://arxiv.org/abs/2608.29615). NeurIPS 2026 Workshop.
+- Zhuge, M., et al. (2024). [Language agents as optimizable graphs](https://arxiv.org/abs/2402.16823). arXiv:2402.16823.
+- Zhang, J., et al. (2024). [AFlow: Automating agentic workflow generation](https://arxiv.org/abs/2410.10762). arXiv:2410.10762.
+- Shinn, N., et al. (2023). [Reflexion: Language agents with verbal reinforcement learning](https://arxiv.org/abs/2303.11366). arXiv:2303.11366.
+- Gou, Z., et al. (2023). [CRITIC: Large language models can self-correct with tool-interactive critiquing](https://arxiv.org/abs/2305.11738). arXiv:2305.11738.
+- Zhong, H., & Zhu, S. (2026). [AI harness engineering: A runtime substrate for foundation-model software agents](https://arxiv.org/abs/2605.13357). arXiv:2605.13357.
+- Lin, J., et al. (2026). [Agentic harness engineering: Observability-driven automatic evolution of coding-agent harnesses](https://arxiv.org/abs/2604.25850). arXiv:2604.25850.
