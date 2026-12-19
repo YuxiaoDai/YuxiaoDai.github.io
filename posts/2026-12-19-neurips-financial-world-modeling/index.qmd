@@ -1,0 +1,160 @@
+---
+title: "NeurIPS 2026: Towards Financial World Modeling"
+description: "Nearly a trillion one-second observations of US equities, 18 ways to train a market encoder, and a finding that forecasting skill and market structure barely line up."
+author: "Yuxiao Dai"
+date: 2026-12-19
+categories: [evals, finance, representation-learning, paper-notes]
+image: fig09_forecast_vs_structure_rank.png
+---
+
+*中文版：[阅读中文版](zh.qmd)*
+
+- Paper: Towards Financial World Modeling ([arXiv:2610.09048](https://arxiv.org/abs/2610.09048)), NeurIPS 2026 main conference
+- Authors: Humzah Merchant (Brown University), Alec Guthrie (University of Chicago), Simon Mahns (Johns Hopkins University), Randall Balestriero (Brown University), Bradford Levy (University of Chicago)
+- Code and data: [GitHub](https://github.com/fin-ai-lab/tfwm); a sample of Market-1T (July 2019 to December 2020) and the 18 pretrained encoders are on [Hugging Face](https://huggingface.co/fin-ai-lab)
+
+This is the other finance paper I liked most at NeurIPS in Sydney. The papers in [my previous post](../2026-12-13-neurips-lookahead-bias/index.qmd) deal with look-ahead bias in LLM backtests. This one asks a different question: what does a model actually learn from market data?
+
+Financial machine learning usually trains a model for one target, such as returns, volatility or liquidity, and judges it by how well it predicts that target. But does a model that is good at predicting short-term returns also capture how stocks move together and what risks they share? A financial world model that can simulate markets and support trading decisions first needs a representation of market state that serves many tasks.
+
+The authors do three things. They build Market-1T, a dataset of nearly one trillion one-second observations of US equities from 2008 to 2025. They design an evaluation that retrains models month by month across 32 months. And they compare 18 ways of training an encoder under the same setup, looking at both short-term forecasting and the market structure in the latent space.
+
+## TL;DR
+
+1. **Different training methods learn different things from the same data.** A model that predicts short-term returns well is not necessarily good at recognising how stocks relate or what risks they share. Ranking the 18 methods plus a random encoder by their average place on forecasting tasks and on structure tasks gives two rankings with a Spearman correlation of only −0.19.
+2. **Forecasting results depend heavily on the market regime.** The same method scores very differently from month to month, while rerunning a month with different random seeds gives stable results. In a variance decomposition, the test month explains 97.2% of the variance in return-forecasting scores, and 98.9% and 99.9% for volatility change and spread change.
+3. **Pretraining and bigger models do not necessarily help.** For predicting changes in the bid-ask spread, none of the 14 self-supervised methods beats a randomly initialised, untrained encoder. At equal training compute, the 5.4M-parameter ViT-Tiny beats larger models on all three tasks, including a ViT-Base trained with 10 times the compute.
+4. **Learning several targets at once helps.** An encoder trained on returns, volatility change and spread change together raises return Rank IC from 0.0272 (single-target model) to 0.0311, and volatility change from 0.0883 to 0.0941. For spread change, the single-target model is still best.
+5. **Execution assumptions dominate backtests.** For the same model, exiting after 15 minutes gives an annualised Sharpe of about 3.7 when trades fill at the midpoint, and roughly zero under typical execution costs. This is one reason the authors use Rank IC rather than Sharpe as their main metric.
+
+## Financial world models and market state
+
+In decision-making and control, a world model describes the state of an environment and predicts how it will change. In financial markets, the first step is representation learning: before building any simulation or trading module, compress high-frequency quotes and trades into a compact vector describing market state, then check what economic information that vector keeps.
+
+Most financial machine learning has focused on a single forecasting task. A model that predicts 15-minute stock returns well may not be good at predicting volatility, judging liquidity or recognising risks that stocks share. So the authors evaluate along two lines: how well the representation predicts short-term market changes, and how well its latent space captures firm identity, the state of the trading day and the common risk structure across stocks.
+
+## Market-1T and the evaluation design
+
+Market-1T covers every stock traded in the US from 2008 to 2025, including foreign companies listed on US exchanges. The data come from the CTA and UTP Securities Information Processor feeds. The authors align the national best bid and offer (NBBO) and trades to one-second intervals: quote fields take the last valid quote in each second, and trade fields summarise the trades within it. Each observation has 11 fields, including bid and ask prices and sizes, open, high, low and close, volume-weighted average price (VWAP), volume and trade count, for close to one trillion 1 Hz observations in total. Keeping one-second resolution lets researchers aggregate to minutes or longer as needed.
+
+Testing on a single historical period says little about how a model will do in a different market regime. In the figure below, each point is a test month. The encoder configuration and training procedure are the same throughout, yet the 15-minute forecasting score moves a lot with market conditions. The figure also shows that return predictability has declined over these years, while spread-change predictability has risen.
+
+![Figure 1. Rank IC of the same encoder configuration in every month from 2008 to 2025, for returns, volatility change and spread change (top to bottom). Each point is a test month; coloured points are the 32 months used in the main evaluation; the dashed line is the mean. Source: paper, Fig. 2.](fig01_rank_ic_by_month.png){fig-alt="Monthly Rank IC from 2008 to 2025 for returns, volatility change and spread change"}
+
+The authors also picked 10 months and retrained each one 10 times with different random seeds. In the variance decomposition, the test month explains 97.2% of the variation in return-forecasting scores, and 98.9% and 99.9% for volatility change and spread change. In other words, differences between models are much smaller than differences between months.
+
+![Figure 2. Variance decomposition: 10 months, each retrained with 10 random seeds (x-axis: month-year). Results within a month are tightly clustered; differences across months are large. Source: paper, Fig. 5.](fig02_variance_decomposition.png){fig-alt="Box plots of Rank IC for 10 months with 10 seeds each"}
+
+The main evaluation samples 32 test months across the 18 years and runs month by month. For each test month, the encoder is trained only on the preceding six months of data, and hyperparameters are chosen on five separate months. The stock universe is rebuilt every month from the previous month's data: common stocks with an average VWAP above \$5, average daily dollar volume of at least \$20 million, and trades in more than 20% of regular-session seconds. This controls for survivorship and look-ahead bias. Time-series foundation models used for comparison, such as Chronos-2 and TimesFM 3.0, keep their existing pretrained weights.
+
+## Comparing 18 training methods
+
+To keep the comparison fair, the authors hold the input, architecture and downstream evaluation fixed as far as possible, so that the methods differ mainly in their training objective.
+
+**Input.** Each sample is a multi-step sequence for one stock over part of a trading day, with the 11 fields at each step. Fields are standardised in groups by economic meaning: all price fields share one mean and standard deviation, which keeps the relative levels of prices; quote sizes, volume and trade count are log-transformed before standardising; all statistics are estimated on the training data only. An extra information token tells the model the normalisation statistics, the start and end time of the window and the aggregation scale.
+
+**Encoder.** All 18 methods use the same ViT-Small with about 21 million parameters (hidden size 384). The supervised methods train for 12 epochs on six months of data, and the self-supervised methods process the same number of samples. Forecasting tasks read the hidden state of the last token; latent-space tests use the mean over the whole sequence.
+
+- 4 supervised methods: three single-target models for 15-minute return, volatility change and spread change, plus a Multihead model that learns all three, trained with a pairwise ranking loss.
+- 14 self-supervised methods: LeJEPA with five pairing strategies (same stock, different view; time warping; Gaussian noise; cross-stock; cross-stock within the same industry), plus DINO, BYOL, I-JEPA, MAE, TimeMAE, CPC, TS2Vec, CoST and TF-C.
+
+![Figure 3. The five LeJEPA pairings. The base view is McDonald's (MCD) on 10 July 2019, 9:38 AM to 1:09 PM. The other panels pair it with another window of the same stock, a time-warped copy, a copy with Gaussian noise, another stock (ADP) and Starbucks (SBUX) from the same industry; the grey line is the base view. Source: paper, Fig. 3.](fig03_lejepa_pairings.png){fig-alt="Six candlestick panels showing the base view and five LeJEPA pairings"}
+
+**Evaluation.** After pretraining, the encoder is frozen and a ridge regression is fitted on its output to predict each of the three targets. Using a linear readout throughout limits the influence of the downstream model and measures how much of the information an encoder keeps can be extracted linearly. An untrained, randomly initialised ViT is included as a baseline to test whether pretraining adds anything.
+
+## Short-term forecasting
+
+At each decision time, the evaluation ranks stocks cross-sectionally. For returns, the start price is the VWAP of the first minute after the observation window ends and the end price is the VWAP of the corresponding minute 15 minutes later; minute VWAPs reduce the effect of momentary quote noise on the label. The metric is the Spearman correlation between predicted and realised rankings, the Rank IC.
+
+Average Rank IC over the 32 test months (linear readout):
+
+| Method | Return | Volatility change | Spread change |
+|---|---|---|---|
+| Supervised: return | 0.0272 | 0.0695 | 0.1305 |
+| Supervised: volatility | 0.0197 | 0.0883 | 0.1480 |
+| Supervised: spread | 0.0178 | 0.0762 | 0.2517 |
+| Supervised: Multihead | 0.0311 | 0.0941 | 0.2455 |
+| Best self-supervised: LeJEPA, time warping | 0.0204 | 0.0721 | 0.1691 |
+| Randomly initialised ViT | 0.0170 | 0.0694 | 0.1692 |
+| CoST | 0.0100 | 0.0339 | 0.0302 |
+
+Three things stand out. First, Multihead beats the matching single-target model on both returns and volatility; only for spreads is the specialist still best. Second, the best self-supervised method, LeJEPA with time warping, is only slightly ahead of the random encoder on returns and volatility, and TS2Vec (0.0205) is about level with it on returns. Third, none of the 14 self-supervised methods beats the random encoder's 0.1692 on spread change, which suggests that market data passed through a random mapping still carry a lot of spread information that a linear regression can use.
+
+## Model size and how representations age
+
+With this paper's data and training budget, bigger models are not a better use of compute. At equal training compute, the 5.4M-parameter ViT-Tiny beats the 21M-parameter ViT-Small and the 86M-parameter ViT-Base on all three forecasting tasks, including a ViT-Base trained with 10 times the compute.
+
+![Figure 4. Rank IC of three ViT sizes at equal training compute (x-axis: training FLOPs). The lighter ViT-Tiny (5.4M parameters) sits above ViT-Small (21M) and ViT-Base (86M) at every compute level; stars mark the reported models. Source: paper, Fig. 6.](fig04_scaling.png){fig-alt="Rank IC against training FLOPs for ViT-Tiny, ViT-Small and ViT-Base"}
+
+The authors also look at how representations age. To separate this from changes in how predictable the market is in different periods, they compare a model trained earlier with a model of the same architecture trained closer to the evaluation month. As the gap between training data and test month grows, return forecasting barely degrades, while volatility and spread forecasting decline more clearly.
+
+![Figure 5. How representations age. The x-axis is the number of months between the training data and the test month; the y-axis is the Rank IC gap relative to a model of the same architecture retrained on recent data. Returns barely change with the gap, while the gap for volatility and spread change grows. Source: paper, Fig. 7.](fig05_temporal_decay.png){fig-alt="Rank IC relative to retraining against months between training and evaluation"}
+
+## Market structure and common risk
+
+**The training pair decides what the model learns.** Multi-view self-supervised learning treats two windows of market data as a positive pair, and which windows are paired directly shapes what the model learns. Take a window of McDonald's intraday trading. It can be paired with another window of McDonald's on the same day, or with Starbucks at the same time. When both windows come from the same stock, the price paths differ but microstructure features such as the distribution of quote sizes are similar, so the model learns to recognise the company. When the pair is a different stock in the same industry at the same time, the main thing the two windows share is the market movement they went through together.
+
+Among the 14 self-supervised methods, the same-stock pairing ranks first at identifying the firm and fourteenth at identifying the trading day. Switching to same-time pairs from the same industry moves day identification up to second.
+
+![Figure 6. The training pair shapes the latent space. Rows: same-stock pairs, time warping, and cross-stock pairs from the same industry (McDonald's vs Starbucks). Middle: the latent space; right: each method's rank among the 14 self-supervised methods on day clustering, firm clustering and the three forecasting tasks. Source: paper, Fig. 1 (left part).](fig06_pairing_latent_rank.png){fig-alt="Augmentation, latent space and rank panels for three pairing strategies"}
+
+The authors measure this structure with four retrieval tasks. They take six firms from three industries, encode each window as a vector, average the vectors by firm and by trading day to get centroids, and check which centroid a test window is closest to. Measured as the hit rate relative to chance, same-stock LeJEPA reaches 5.36× on firm retrieval but only 1.31× on day retrieval; with cross-stock pairs from the same industry, firm retrieval drops to 1.52× and day retrieval rises to 2.22×.
+
+![Figure 7. The four retrieval tasks. T1 finds the same-industry partner firm's window from the same day; T2 finds the centroid of its own trading day; T3 finds its own firm's centroid (excluding that day); T4 checks whether its firm's centroid is closest to the partner firm's centroid. Source: diagram above Table 3 in the paper.](fig07_retrieval_tasks.png){fig-alt="Four scatter panels illustrating retrieval tasks T1 to T4"}
+
+**Common risk exposure.** Firms and trading days have clear labels, but common risk has to be estimated from how prices move together. In each test month, the authors extract statistical factors from the correlation matrix of five-minute stock returns, estimate each stock's factor loadings, then fit a regression from the month-average embeddings of some firms and check whether it recovers the loadings of the other firms. This tests whether the embeddings recover common risk already present in that month, not whether they predict future risk.
+
+![Figure 8. The factor-loading test, using August 2020 as an example. Left to right: statistical factors estimated from the correlation matrix of five-minute mid-quote returns (six factors in this month); each stock as a point in loading space; predicting each stock's loading on the first factor from its month-average embedding (I-JEPA reaches a correlation of 0.77 here, the random encoder 0.62); how many loading directions the embedding's top 10 principal components cover. Source: diagram below Table 3 in the paper.](fig08_factor_loadings.png){fig-alt="Correlation matrix, loading space, decoded loading scatter and subspace coverage bars"}
+
+Take CoST. Its Rank IC for future returns is only 0.0100, below the random encoder's 0.0170. But in recovering factor loadings it reaches an average correlation of 0.711, clearly above the random encoder's 0.495. Looking only at short-term return forecasting would miss models like this that keep information about common risk.
+
+## Forecasting rank and structure rank disagree
+
+Putting the 18 methods and the random encoder together and ranking them by average place on forecasting tasks and on structure tasks, the two rankings have a Spearman correlation of only −0.19. In the figure below, the x-axis is the forecasting rank and the y-axis the structure rank: Multihead is first on forecasting, TimeMAE stands out on structure, and no method leads on both.
+
+![Figure 9. Average rank of the 19 encoders (including the random ViT) on forecasting tasks (x-axis) and structure tasks (y-axis); further right and higher is better. Multihead is best at forecasting, TimeMAE best on structure, and no method leads on both. Source: paper, Fig. 8.](fig09_forecast_vs_structure_rank.png){fig-alt="Scatter of forecasting rank against latent-structure rank for 19 encoders"}
+
+## From Rank IC to Sharpe: trading costs and portfolio construction
+
+Everything so far is measured by Rank IC. Rank IC says how well a model ranks stocks; whether that turns into portfolio returns depends on how you trade and at what prices you fill.
+
+The authors test this with a simple portfolio. Once a day at 13:45 New York time they select stocks cross-sectionally, keeping only names whose predicted return exceeds the round-trip trading cost, with equal weights on the long and short sides so the book is dollar-neutral. There are two exits: unwind after 15 minutes, or hold to the 16:00 closing auction.
+
+Execution cost is expressed as EFQ, the effective-to-quoted half-spread ratio: the effective half-spread actually paid as a share of the half-spread quoted when the order was sent. 0% is a fill at the midpoint; 100% pays the full quoted spread. Citing work by Levy, the authors take 55% (direct market access) to 88% (NYSE) as the typical range for orders routed to the market rather than sold to a wholesaler.
+
+The figure below is the paper's Fig. 13. For Multihead with midpoint fills (EFQ of 0), the 15-minute exit has an annualised Sharpe of about 3.7 and the closing-auction exit about 2.6. In the typical 55–88% range, the 15-minute exit is already around zero; the closing-auction exit is still around 2 at the low end of the range and falls as costs rise, to about 0.6 at 88%. The single-target return model and LeJEPA with time warping sit lower, and the latter has a negative Sharpe in the typical range when it exits in the closing auction.
+
+![Figure 10. Annualised Sharpe of the long-short portfolio as execution cost (EFQ) rises. Left: exit after 15 minutes; right: hold to the closing auction; the grey band is the typical 55–88% range. Red: Multihead; purple: single-target return model; blue: LeJEPA with time warping. Source: paper, Fig. 13.](fig10_efq_sharpe.png){fig-alt="Annualised Sharpe against EFQ for two exit rules and three encoders"}
+
+With a single portfolio it is hard to tell whether differences come from the encoder or from how the portfolio is built. So the authors break the path from a return forecast to a Sharpe ratio into six choices: universe, stock selection, weighting, risk model, execution cost (EFQ) and rebalancing frequency. Leaving out combinations that do not make sense, that gives 2,448 configurations (Table 6 in the paper).
+
+The results are in Table 7. The higher the execution cost, the more the implementation matters: at an EFQ of 0, changing only the rebalancing frequency moves annualised Sharpe by 2.3; at 100%, by 24.7. Meanwhile, the correlation between an encoder's Rank IC and its average Sharpe across configurations falls from +0.92 to +0.46, and the average correlation within a single configuration falls from +0.52 to +0.29.
+
+The authors conclude that these implementation choices move Sharpe much more than the choice of encoder. Averaged over configurations, though, Rank IC and Sharpe stay positively correlated, strongly so at low cost, so the paper uses Rank IC as its main measure of representation quality and treats the portfolio experiments as a robustness check.
+
+## My take
+
+What follows is my view, not the paper's conclusions.
+
+**The evaluation design is itself a contribution.** The test month explains more than 97% of the variance in scores, while reruns with different seeds in the same month are stable. So when a paper reports results on a single period, the gaps between models may mostly reflect which period was chosen. Retraining month by month, averaging over many months and building the universe from last month's data address the same kind of problem as the look-ahead bias in the previous post: first make sure the evaluation can be trusted, then compare models.
+
+**A random encoder should be a standard baseline.** On spread change, no self-supervised method beats a randomly initialised ViT; on returns and volatility, most are only slightly ahead. Without this baseline, it is easy to credit pretraining with effects that come from input construction and the linear readout.
+
+**What counts as a good representation depends on the use.** The forecasting and structure rankings are almost unrelated. Someone looking for short-term alpha will look at Rank IC; someone building risk models or portfolios may care more about whether factor loadings can be recovered. Choosing a model on one metric will miss models that are better for another use, and CoST is an example.
+
+**Smaller models doing better suggests the bottleneck is not parameter count.** With this paper's data and training conditions, the same compute goes further in a smaller model. My reading is that one-second market data have a low signal-to-noise ratio and a distribution that shifts over time, so scaling experience from NLP does not carry over directly. The paper only goes up to ViT-Base, though, and how far the result extends to larger models needs more experiments.
+
+The paper has no separate limitations section; in the NeurIPS checklist the authors only say the evaluations are limited in scope. A few things I would still ask about:
+
+- **The structure tasks use small samples.** In each evaluation month, firm and day retrieval use six firms from three randomly chosen industries, so it is worth keeping in mind how sensitive the results are to which industries and firms are drawn.
+- **One time scale.** The data are at one-second resolution, but the main forecasting results are all evaluated at a 15-minute horizon. Whether the ranking of methods holds at shorter or longer horizons is not clear.
+- **The portfolio experiment is simplified.** One selection a day at 13:45 with equal-weighted long and short legs is mainly there to show the effect of execution costs and implementation choices. It does not represent the returns of a strategy you could run.
+- **There is still a gap to a world model.** This paper is about state representations. In the conclusion, the authors say the next step is to learn temporal dynamics on top of these representations, and eventually dynamics conditioned on trading actions. A financial world model that can simulate markets is still a direction rather than a result.
+
+## References
+
+- Merchant, H., Guthrie, A., Mahns, S., Balestriero, R., & Levy, B. (2026). [Towards Financial World Modeling](https://arxiv.org/abs/2610.09048). NeurIPS 2026.
+- Paper code: [fin-ai-lab/tfwm](https://github.com/fin-ai-lab/tfwm); dataset construction code: [fin-ai-lab/market-1t](https://github.com/fin-ai-lab/market-1t)
+- Sample data and the 18 pretrained encoders: [Hugging Face: fin-ai-lab](https://huggingface.co/fin-ai-lab)
+
+Figure notes: Figures 1–10 are the paper's own figures, taken from the plot files in the authors' public code repository, fin-ai-lab/tfwm. Figure 6 shows the left part of the original figure.
