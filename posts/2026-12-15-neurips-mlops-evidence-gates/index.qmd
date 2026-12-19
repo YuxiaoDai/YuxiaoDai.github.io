@@ -1,5 +1,5 @@
 ---
-title: "NeurIPS 2026: Evidence Gates for MLOps Agents"
+title: "NeurIPS 2026: Autonomous MLOps Agent"
 description: "In a NeurIPS 2026 workshop paper on cloud MLOps agents, the gates held for every model, yet verified deployments ranged from 38% to 99% even with no injected faults."
 author: "Yuxiao Dai"
 date: 2026-12-15
