@@ -1,6 +1,6 @@
 ---
-title: "NeurIPS 2026：用证据门控约束 MLOps agent"
-description: "一篇 NeurIPS 2026 workshop 论文用证据门控约束云端 MLOps agent：门控规则在各模型上执行一致，但无故障时的部署成功率仍因模型从 38% 到 99% 不等。"
+title: "NeurIPS 2026：自主 MLOps Agent"
+description: "一篇 NeurIPS 2026 workshop 论文让 agent 自主完成从需求到云端上线的 MLOps 全流程：验证规则在各模型上执行一致，但无故障时的部署成功率仍因模型从 38% 到 99% 不等。"
 author: "Yuxiao Dai"
 date: 2026-12-15
 categories: [evals, agents, mlops, paper-notes]
