@@ -5,6 +5,10 @@ author: "Yuxiao Dai"
 date: 2026-12-13
 categories: [evals, data-leakage, finance, paper-notes]
 image: fig11_same_model_two_uses_en.png
+open-graph:
+  image: social_card.png
+twitter-card:
+  image: social_card.png
 ---
 
 *中文版：[阅读中文版](zh.qmd)*
