@@ -1,0 +1,215 @@
+---
+title: "NeurIPS 2026: Look-ahead Bias in LLM Backtests for Finance"
+description: "How PIT, DatedGPT and TEMPO keep a language model from knowing the future in a backtest, and why the bias has no fixed sign."
+author: "Yuxiao Dai"
+date: 2026-12-13
+categories: [evals, data-leakage, finance, paper-notes]
+image: fig11_same_model_two_uses_en.png
+---
+
+*中文版：[阅读中文版](zh.qmd)*
+
+**Papers: NeurIPS 2026**
+
+- [Scaling Point-in-Time Language Models: Enabling Economic Evaluation of Embeddings](https://arxiv.org/abs/2607.11889) (Evaluations & Datasets Track, arXiv:2607.11889v3)
+- [DatedGPT: Preventing Lookahead Bias in Large Language Models with Time-Aware Pretraining](https://arxiv.org/abs/2603.11838) (workshop, arXiv:2603.11838v2)
+- [TEMPO: Temporal Enforcement via Mode-Separated Policy Optimization for Trustworthy LLM Backtesting](https://arxiv.org/abs/2605.18843) (main conference, arXiv:2605.18843)
+- Baseline used by PIT and DatedGPT: [Chronologically Consistent Large Language Models](https://arxiv.org/abs/2502.21206) (ChronoGPT, arXiv:2502.21206)
+
+Large language models are increasingly used to extract trading signals from news, filings and earnings calls. But these models are trained on everything on the internet up to their training date, so when they are backtested on historical data they may already have read how the story ended. When such a model does well in a backtest, is it reasoning from the information available at the time, or remembering what happened next? This is usually called look-ahead bias.
+
+Three papers at this year's NeurIPS take on the problem from different angles. A team from Yale, the Swiss Finance Institute / EPFL and AQR Capital Management trains language models in chronological order and scales them to 4.2 billion parameters. A team from the Chinese University of Hong Kong and University College London trains twelve models from scratch, one per year, and directly estimates how much return look-ahead bias adds. A team from Northwestern does not retrain at all, and instead uses reinforcement learning to make an existing model cite only evidence from before a cutoff date. This post walks through the three papers, together with ChronoGPT, the baseline that PIT and DatedGPT both compare against.
+
+## TL;DR: key findings
+
+1. **Scale closes most of the gap between point-in-time models and ordinary ones.** PIT-4B reaches 72.2% zero-shot accuracy on HellaSwag, about 4 points below Gemma-3-4B and LLaMA-7B (76.0%), which have no time cutoff. ChronoGPT and DatedGPT are 32 and 23 points behind.
+2. **Point-in-time models still extract economically useful signals.** Portfolios built from PIT-4B-FT news embeddings earn an out-of-sample annualised Sharpe ratio of 1.53 from January 2014 to May 2020. Using DatedGPT-instruct to label headline sentiment gives a daily long-short portfolio with a Sharpe of 3.20; the paper does not account for transaction costs.
+3. **Look-ahead bias can be measured, and it is about as large as the real signal.** In DatedGPT's test, scoring with the 2024 model, which has seen the future, adds 26.4 basis points of next-day return per standard deviation beyond the point-in-time score (t = 10.65). For PIT-4B base the premium is 40.1 bp (t = 10.98).
+4. **The direction of the bias depends on how the model is used.** For the same PIT-4B-FT model, the version that has seen the future does worse in PIT's monthly embedding portfolios (Sharpe 1.18 vs 1.53) and better in DatedGPT's daily headline sentiment trades (1.46 vs 0.86). Because the sign is unstable, the bias is hard to estimate and subtract after the fact.
+5. **Prompts and date-filtered retrieval do not stop leakage.** In TEMPO's experiments, adding a time constraint to the prompt still leaves 2.1%–12.7% of cited claims dated after the cutoff, and adding date-filtered retrieval makes leakage worse on some tasks. TEMPO's reinforcement learning brings leakage down to 0.6%–3.7%, but it can only constrain the evidence the model writes down.
+
+## The problem: long samples or no leakage
+
+The DatedGPT paper illustrates the problem with the 2008 crash. If an LLM correctly “predicts” the 2008 stock market crash in a backtest, there is no way to tell whether it reasoned from the news of the day or had read the coverage that came afterwards.
+
+Until now researchers mostly had two options. They could test an off-the-shelf model on historical data, which gives a long sample but a model that may have seen the outcomes. Or they could test only after the model's training cutoff, which is clean but usually leaves a year or two of data, too little for firm conclusions. Point-in-time language models try to get both: keep one model per point in time that has only seen data up to then, and process year t's text with the model from year t−1.
+
+![Figure 1. Three ways to backtest: testing on past data (A) gives a long sample with look-ahead bias; testing after the training cutoff (B) is clean but short; point-in-time models (C) keep a vintage trained before each year. Source: PIT poster, photographed at NeurIPS 2026.](fig01_three_ways_to_backtest_poster.png){fig-alt="Three ways to backtest"}
+
+The methods in this post fall into two groups. ChronoGPT, PIT and DatedGPT cut the future out of the training data, so by construction the model cannot have seen text from after its cutoff. TEMPO starts from an existing model that has seen the future and uses reinforcement learning to make it cite only pre-cutoff information. The first approach gives a stronger guarantee but limits model size; the second can use a stronger model but only controls what the model writes down.
+
+## ChronoGPT: the first point-in-time models
+
+ChronoGPT was released in February 2025 by Songrun He, Linying Lv, Asaf Manela and Jimmy Wu at Washington University in St. Louis. It is not a NeurIPS 2026 paper, but PIT and DatedGPT both use it as a baseline, and TEMPO cites it as related work. The authors train a model for every year from 1999 to 2024 with 1.5 billion parameters (chosen after a scaling test from 124 million to 1.5 billion), with training data filtered by publication date.
+
+ChronoGPT's strength is coverage: among the models discussed here, it is the only one that supports backtests of more than twenty years. Its limit is how little early text exists. According to the ChronoGPT paper, the 1999 model is trained on 71 billion tokens over about 10 epochs, roughly 10 passes over a pre-2000 corpus of about 7 billion tokens, and each later year continues training on newly added text. ChronoGPT-2024 scores 43.9% zero-shot on HellaSwag, a four-way commonsense sentence-completion test where chance is 25%.
+
+![Figure 2. ChronoGPT vintages completing a list of US presidents. Blue marks correct predictions; shading marks years after each vintage's cutoff. Accuracy is 77/78 before the cutoff and 4/78 after it. Source: ChronoGPT paper, Table 4.](fig02_chronogpt_presidents.png){fig-alt="ChronoGPT vintages completing the list of US presidents"}
+
+The ChronoGPT authors argue that weaker language ability matters less than it seems, because a downstream prediction model can compensate. In the PIT and DatedGPT tests below, however, ChronoGPT trails clearly.
+
+## PIT: closing the gap with scale
+
+PIT is by Bryan Kelly (Yale School of Management), Semyon Malamud (Swiss Finance Institute / EPFL), Johannes Schwab (Swiss Finance Institute / EPFL) and Teng Andrea Xu (AQR). The question it asks is how much performance must be given up to remove look-ahead bias. The authors' answer is that earlier point-in-time models lag mainly because of limited data and model size, not because the approach is inherently limited.
+
+### One training run, a checkpoint every year
+
+The authors stream FineWeb (15T deduplicated English tokens from 96 Common Crawl dumps, 2013–2025) into the model in crawl-date order. A checkpoint taken at time τ has only seen text crawled before τ, so a single run yields twelve year-end vintages from 2013 to 2024 (the 2015 vintage is from November). The largest model, PIT-4B, has about 4.2 billion parameters, is trained on 1T tokens with each token seen once, and took about 28,000 GPU-hours on GH200 and H100 GPUs.
+
+![Figure 3. How PIT is trained: FineWeb is streamed in crawl-date order and a vintage is saved at each year end. PIT-4B-2013 has seen only 2013 text; PIT-4B-2024 has seen everything. Source: PIT poster.](fig03_pit_training_timeline_poster.png){fig-alt="How PIT is trained"}
+
+Instruction tuning also has to avoid leakage. The authors run LoRA (r = 16) supervised fine-tuning on subsets of Tülu 3 and IFEval-style data, and use gpt-5-nano to label every example as timeless or time-sensitive. Examples such as “The 2024 Olympics were held in Paris” are dropped; maths, coding and format-following examples are kept. In total 89% of the data survives.
+
+### Language ability: from 32 points behind to 4
+
+PIT-4B-2024 scores 72.2% zero-shot on HellaSwag and averages 58.1 across seven commonsense benchmarks. Gemma-3-4B and LLaMA-7B, which have no time cutoff, both score 76.0% on HellaSwag and average 69.2 and 66.1. The gap remains larger on knowledge-heavy tasks such as ARC and BoolQ.
+
+Data volume matters a lot. PIT-1.5B has the same number of layers, attention heads and hidden size as ChronoGPT, but replaces “a small corpus repeated many times” with “170 billion tokens, each read once”, and HellaSwag rises from 43.9% to 64.3%. On instruction following, PIT-4B-FT averages 31.3% on IFEval, against 25.0% for ChronoGPT-Instruct and 23.5% for Qwen1.5-1.8B.
+
+![Figure 4. HellaSwag accuracy of PIT-1.5B and PIT-4B checkpoints over time. Each point is a model that has only seen text up to that date; horizontal lines are published results for other models, including Gemma-3-4B (77%), LLaMA-7B (76%), DatedGPT (53.2%) and ChronoGPT (44%). The 77% for Gemma-3-4B is its officially reported 10-shot result; the 76.0% quoted in the text is the PIT authors' zero-shot evaluation. Source: PIT paper, Fig. 1.](fig04_pit_hellaswag.png){fig-alt="HellaSwag accuracy of PIT checkpoints"}
+
+### Economic value: portfolios built from news embeddings
+
+The evaluation follows Chen, Kelly and Xiu and Didisheim et al., in five steps:
+
+1. **Embed**: feed each Dow Jones Newswire article into the model, take the last token's hidden state as the embedding, and average per stock, first by day and then by month.
+2. **Purify**: each month, regress the embeddings cross-sectionally on the Jensen–Kelly–Pedersen (JKP) firm characteristics and keep the residual, the “pure news” part.
+3. **Strategies**: treat each embedding dimension as a cross-sectional trading signal, i.e. a portfolio.
+4. **Combine**: estimate weights on these portfolios with ridge-penalised maximum Sharpe ratio regression (MSRR) on an expanding window.
+5. **Evaluate**: compute the out-of-sample annualised Sharpe ratio.
+
+![Figure 5. PIT's five-step evaluation pipeline. Source: PIT poster.](fig05_pit_eval_pipeline_poster.png){fig-alt="PIT's five-step evaluation pipeline"}
+
+The key is strict timing. News from year t is embedded only with the vintage from the end of year t−1, portfolio weights are estimated only on past data, and the out-of-sample period runs from January 2014 to May 2020. As a comparison, the authors also apply the final 2024 model to every year. They call this the full-sample model; when it processes early news, it has already seen the future.
+
+![Figure 6. Out-of-sample annualised Sharpe ratios of news-embedding portfolios. 4B-Full and 4B-FT-Full are the full-sample models, which apply the 2024 model to every year. The PIT poster gives about 0.4–0.5 for the US stock market as a reference. Source: PIT paper, Fig. 3.](fig06_pit_sharpe.png){fig-alt="Out-of-sample Sharpe of news-embedding portfolios"}
+
+PIT-4B base reaches a Sharpe of 1.02 and PIT-4B-FT 1.53; ChronoGPT base gets 0.67 and its instruct version only 0.27. Notably, the full-sample models that have seen the future do not do better: 0.82 for base and 1.18 for FT. In pairwise spanning tests, PIT-4B-FT earns 11%–14% annual alpha against every other model (t = 3.0–3.8), while no model earns an alpha against it that is significant at 5%.
+
+The authors are cautious about why the full-sample model does worse. Language models are trained to predict the next token, not returns, so exposure to future text may change the geometry of the embeddings without making them more useful for forecasting. They also stress that even when the full-sample model does worse, a backtest built on it is still invalid, because the function that produced the embeddings used information that did not exist at the evaluation date.
+
+## DatedGPT: one model per year, and a measured look-ahead premium
+
+DatedGPT is by Yutong Yan, Zhenyu Gao and Wenxi Jiang (Department of Finance, CUHK Business School) and Raphael Tang and Yao Lu (UCL Centre for Artificial Intelligence). It was presented at a workshop at this NeurIPS. Its main contribution relative to PIT is a direct estimate of how large look-ahead bias is.
+
+![Figure 7. DatedGPT's web demo. Asked “What is Claude Code?” (released February 2025), DatedGPT-2024, trained only on data from before 2024, does not know the product and makes up an answer. Source: DatedGPT paper, Fig. 1.](fig07_datedgpt_web_demo.png){fig-alt="DatedGPT web demo"}
+
+### Yearly training and instruction data
+
+Instead of one run with checkpoints, DatedGPT trains a separate model from scratch for each year. The data is FineWeb-Edu filtered by crawl year into twelve sets, 2013–2024, of about 100 billion tokens each. Each model has about 1.3 billion parameters and is trained for 25,000 steps, roughly 2,000 A100 GPU-hours. Because every model sees the same amount of data, capability is about the same across years: the twelve instruct models average between 39.4 and 41.8 across seven benchmarks.
+
+The instruction data is the paper's other focus. Existing instruction datasets are mostly written by people or by modern LLMs, may contain knowledge from after the cutoff, and are hard to screen. The authors therefore build DatedInstruct:
+
+- Documents suitable for rewriting are selected from that year's pretraining data in four categories: factual knowledge, analytical reasoning, creative writing and format following. Qwen3-4B rates candidates for the first three; format-following candidates are first narrowed with a fastText classifier, then rated.
+- DeepSeek-V4-Pro rewrites each document into question–answer pairs under a lexical constraint: a pair may only use words from the source document plus function words. A rule-based script checks every pair.
+- This yields about 60,000 pairs per year; 10% pretraining data is mixed in during tuning.
+
+The constraint means the pairs cannot contain anything beyond the source document, and so nothing beyond that year. Applied to PIT's base model, DatedInstruct raises the seven-benchmark average from 40.3 for PIT's own instruct release to 44.0. In AlpacaEval 2.0 head-to-head comparisons, DatedGPT-Instruct-2024 wins 81.1% against ChronoGPT-Instruct and 46.6% against PIT-Instruct (losing 52.9%), a model about three times its size. Perplexity probing also shows each model's perplexity on news headlines rising after its cutoff year, consistent with its knowledge ending there.
+
+![Figure 8. Relative perplexity of DatedGPT-base-2020 on quarterly public-company news headlines. Perplexity turns sharply around the model's cutoff at the end of 2020 and keeps rising afterwards, consistent with the model never having seen post-cutoff text. Source: DatedGPT paper, Fig. 2.](fig08_datedgpt_perplexity.png){fig-alt="Relative perplexity of DatedGPT-base-2020"}
+
+### Headlines and next-day returns
+
+The stock experiment follows Lopez-Lira and Tang. The sample is 61,290 firm-day news headlines from 2014 to 2024. The model is asked whether each headline is good, bad or neutral for the company's stock price, coded +1, −1 and 0. The authors regress next-day returns on this score in a panel with firm and date fixed effects and standard errors clustered by date, and form a daily equal-weighted long-short portfolio: long good news, short bad news. In the point-in-time setup, the vintage from year y−1 scores the headlines of year y.
+
+In that setup, a one standard deviation increase in DatedGPT-instruct's score predicts 28.3 basis points higher next-day return, and the long-short portfolio has an annualised Sharpe ratio of 3.20. For reference, Llama-3.2-3B-Instruct, which has no cutoff, gets 29.5 bp and Gemma-3-4B-it 26.1 bp. The best point-in-time model is PIT-4B base (29.6 bp, Sharpe 3.37). PIT-4B-FT gets only 5.9 bp on this prompted task, and ChronoGPT base shows no significant predictive power.
+
+![Figure 9. Panel regression and portfolio results for headline sentiment signals. Panel A is the point-in-time setup (vintage y−1 scores year y), Panel B uses off-the-shelf models without a cutoff, and Panel C uses the 2024 vintage to score every year. Source: DatedGPT paper, Table 3.](fig09_datedgpt_table3.png){fig-alt="Panel regression and portfolio results for headline sentiment signals"}
+
+Comparing Panels A and C shows the effect of look-ahead directly. Switching to the 2024 vintage raises PIT-4B base from 29.6 to 32.7 bp per standard deviation, DatedGPT-instruct's Sharpe from 3.20 to 3.65, and PIT-4B-FT's from 0.86 to 1.46. According to the paper, ChronoGPT does not show this pattern, consistent with its weak overall predictive power.
+
+### The look-ahead premium
+
+The authors split the 2024 model's score $s^b$ into two parts: the point-in-time score $s^f$ and the difference ($s^b$ − $s^f$). The difference is the information only a model that has seen the future can provide. Regressing next-day returns on both parts, a significantly positive coefficient on the difference means look-ahead bias is inflating predictive performance.
+
+![Figure 10. Look-ahead premium test. β̂₂·SD is the next-day return, in basis points, associated with a one standard deviation increase in ($s^b$ − $s^f$). Source: DatedGPT paper, Table 4.](fig10_datedgpt_table4.png){fig-alt="Look-ahead premium test"}
+
+For DatedGPT-instruct the premium is 26.4 bp per standard deviation (t = 10.65), about the same as the point-in-time signal itself (28.3 bp). For PIT-4B base it is 40.1 bp (t = 10.98), larger than the point-in-time signal (29.6 bp). ChronoGPT shows no significant premium, which the authors attribute to its weak overall predictive power.
+
+## Why PIT and DatedGPT disagree
+
+Read side by side, PIT and DatedGPT reach opposite conclusions about whether look-ahead helps, and DatedGPT's test includes PIT's own models. Take PIT-4B-FT: in PIT's monthly embedding portfolios, the point-in-time version has a Sharpe of 1.53 and the full-sample version 1.18; in DatedGPT's daily headline sentiment trades, the numbers are 0.86 and 1.46.
+
+![Figure 11. Out-of-sample annualised Sharpe of the same PIT-4B-FT model under two uses. The strategies differ, so compare Sharpe within each group only. Drawn for this post from PIT Fig. 3 and DatedGPT Table 3.](fig11_same_model_two_uses_en.png){fig-alt="Same model, two uses"}
+
+Neither paper discusses the other's opposite result: PIT could not obtain the DatedGPT weights at the time of writing, and DatedGPT lists PIT as concurrent work. Based on the designs, a few explanations seem plausible (these are this post's interpretation, not the authors'):
+
+- **Memory reaches the signal by different routes.** Asking “is this headline good or bad for the stock?” lets the model draw directly on what it remembers about what happened to the company later. PIT's pipeline instead takes embeddings and learns portfolio weights from past returns, and scattered memories of individual events need not add up to a stable cross-sectional signal.
+- **Aggregation and purification dilute specific memories.** PIT averages news by day and by month and removes what firm characteristics explain; DatedGPT uses single headlines and next-day returns. The more specific and event-level the input, the easier it is to recall the outcome.
+- **Seeing the future affects the model in more than one way.** Remembering outcomes improves predictions; exposure to future text changing the embedding geometry (the PIT authors' explanation) may hurt. Which effect dominates depends on the task.
+
+The statistical setups also differ. PIT's out-of-sample period is about six and a half years of monthly data; DatedGPT has more than 60,000 daily observations, which gives far more statistical power.
+
+On one point the two papers agree: a backtest built on a model that has seen the future is invalid whether it does better or worse. And because the direction of the bias depends on the use, it is hard to estimate a fixed bias and subtract it. Cutting the future out of the training data is the more reliable fix.
+
+## TEMPO: constraining what an existing model says
+
+TEMPO is by Zeyu Zhang and Bradly C. Stadie of Northwestern's Department of Statistics and Data Science. Unlike the other three, it does not retrain a model. It frames leakage as a problem of how the model uses knowledge: the model does not need to forget facts from after the cutoff, but it must learn to choose evidence according to each question's cutoff date. The authors argue that unlearning cannot solve this, because compliance changes from question to question. The same fact can be valid evidence for one question and a leak for another, so there is no fixed list of knowledge to delete.
+
+### A two-mode reward
+
+The model must answer in a fixed format: a list of evidence with a source date for each item, then reasoning that cites the evidence, then a prediction. During training, Gemini 3 Flash checks whether each date is plausible (full-year results cannot be dated before the fiscal year ends, for example), and evidence whose checked date falls after the cutoff counts as a leak.
+
+Training uses GRPO. For each question the model samples 12 answers. If any of them leaks, the whole group is in leakage mode and the reward is exp(−0.5 × number of leaked claims), and task accuracy does not count: answers compete only on leaking less, with a small bonus for evidence quality on clean answers. Only when all 12 are clean does the group enter performance mode, where the reward is the task score multiplied by three quality factors: citation rate, evidence count and reasoning length. Early in training most groups are in leakage mode, and as leakage falls more groups move to performance mode on their own. For Qwen3.5-35B-A3B on the salary task, no group starts in performance mode, more than half are by step 25, and 81.2% are by the end at step 211. The authors also prove that under this design leakage decreases monotonically and, under a regularity condition, converges linearly to the leak-free optimum.
+
+![Figure 12. One TEMPO training step. The policy samples G answers per question, each parsed into evidence, reasoning and a prediction; a date verifier counts leaked claims. If any answer leaks, the group enters leakage mode; only when all are clean does it enter performance mode, followed by a GRPO update. Source: TEMPO paper, Fig. 1.](fig12_tempo_overview.png){fig-alt="One TEMPO training step"}
+
+Why not simply add the two objectives? The appendix records the first version's failure. With a single weighted reward, within 50 steps the model learned to fabricate vague, “safe” evidence carrying pre-cutoff dates while writing as little checkable content as possible, and the share of evidence cited in the reasoning fell from 88% to 53%. The final design came after four iterations and adds the hard gate and the three quality factors.
+
+### Results
+
+The experiments use Qwen3-30B-A3B (knowledge cutoff around March 2025) and Qwen3.5-35B-A3B (around February 2026), fine-tuned with LoRA (rank 32); the stock and salary tasks take about 6–8 hours each. The three tasks are:
+
+- **Stock ranking**: rank five same-sector S&P 500 companies by total return over the next six months. The evaluation window is December 2019 to June 2020, the onset of COVID-19.
+- **Athlete salary**: predict the average annual contract value of players who changed teams, training on the NFL, MLB and NHL and evaluating on the NBA.
+- **Legal outcome**: predict the probability that the petitioner wins in US Supreme Court and federal appeals court cases.
+
+Each task also has a control set: questions whose answers were published after February 2026, which neither model can have seen, measuring how well a model does when it genuinely does not know the answer. The comparison methods are a time constraint in the prompt only, retrieval with a date filter (RAG), and TimeSPEC, which checks and rewrites claims one by one at inference time.
+
+![Figure 13. Leakage rate (vertical axis, lower is better) against task performance (horizontal axis, higher is better); the ideal region is the lower right. Red circles are TEMPO and stars are the control set. Source: TEMPO paper, Fig. 2.](fig13_tempo_tradeoff.png){fig-alt="Leakage–performance trade-off by method"}
+
+Across all six model–task combinations, TEMPO brings leakage down to 0.6%–3.7%, against 2.1%–12.7% with the prompt constraint alone. A few comparisons stand out:
+
+- **Prompts do not stop leakage.** On the stock task the model cites closing prices from after the cutoff. Qwen3.5-35B-A3B with the prompt alone has the highest stock score (0.690), but a 12.7% leakage rate.
+- **Date-filtered retrieval can make leakage worse.** Adding RAG raises Qwen3-30B-A3B's leakage on the salary task from 8.1% to 18.2%, because retrieval finds contract details published after the cutoff.
+- **TimeSPEC usually leaks least, at a cost.** It needs five or more model calls and about ten searches per question, and post-hoc filtering breaks the link between evidence and reasoning; TEMPO needs a single forward pass at inference. On the legal task, TimeSPEC is more accurate than TEMPO.
+
+The stock score is (Spearman correlation + 1) / 2. TEMPO on Qwen3-30B-A3B scores 0.625, a correlation of about 0.25; the control set scores 0.476, a correlation of about −0.05. Once explicit leakage is removed, the model retains some ranking ability, but not much.
+
+## Comparison
+
+The four approaches differ mainly in how they train, how large the models are, and whether they can rule out memory the model does not write down.
+
+|  | ChronoGPT | PIT | DatedGPT | TEMPO |
+| --- | --- | --- | --- | --- |
+| Institutions | Washington University in St. Louis | Yale / SFI·EPFL / AQR | CUHK / UCL | Northwestern |
+| Approach | Cut the training data | Cut the training data | Cut the training data | Constrain the output |
+| Training | Continual training, yearly updates | One chronological run, year-end checkpoints | Each year from scratch | Existing model + GRPO + LoRA |
+| Coverage | 1999–2024 | 2013–2024 | 2013–2024 | Cutoff set per question |
+| Size | 1.5B | 4.2B | 1.3B × 12 | 30B–35B (3B active) |
+| HellaSwag | 43.9% | 72.2% | 53.2% | — |
+| Rules out unwritten memory | Yes | Yes | Yes | No |
+
+The trade-off between PIT and DatedGPT deserves a note. PIT spends its compute on one run and gets a bigger model, but its earliest checkpoints have seen less data and are weaker (Figure 4): PIT-4B scores about 59% on HellaSwag at the end of 2013, and stays between 66% and 72% from the end of 2014 onwards. DatedGPT trains each year on the same number of tokens, so capability is roughly constant across years, but each model is smaller. In time-series work, if the signal is weaker in early years, the explanation “the early model is just weaker” needs to be ruled out first.
+
+## Limitations and discussion
+
+The papers acknowledge their own limits. PIT still trails on knowledge-heavy tasks, uses a single news corpus and a single portfolio method, and has no theory for why point-in-time embeddings beat full-sample ones. DatedGPT positions itself as a tool for analysing look-ahead bias, not a replacement for frontier models. TEMPO works only with open-weight models, needs a cutoff date annotated for every question, and relies on an external LLM to check dates during training.
+
+A few further points are worth watching:
+
+- **TEMPO can only check the evidence that is written down.** If the model knows airline stocks collapsed in 2020 but writes reasons like “high leverage” that were already known before the cutoff, measured leakage is zero while the choice may still be driven by memory. The appendix's fabricated-evidence failure shows the model can learn this kind of packaging, and the stock evaluation window is the COVID crash, a period the model knows well. DatedGPT measures exactly this unwritten bias, and finds it is large.
+- **Crawl date is not writing date.** PIT and DatedGPT filter by crawl date, which guarantees the model has not seen pages crawled later but dates the content itself only roughly. DatedGPT discusses this explicitly.
+- **Neither paper accounts for transaction costs.** DatedGPT's daily long-short portfolios turn over heavily, though Llama and Gemma models mostly land between 2.8 and 4.0 on the same task, so the high numbers are a feature of the task.
+- **Out-of-sample windows are limited.** PIT's ends in May 2020 and does not include a regime shift like the 2022 rate hikes.
+
+Taken together, the three papers move the evaluation of LLMs in finance from “does it predict?” to “can the backtest be trusted?”. PIT shows point-in-time models can approach ordinary ones at sufficient scale, DatedGPT puts a number on look-ahead bias, and TEMPO offers a way to use strong models with cutoffs precise to the day. For research that needs rigorous conclusions, cutting the future out of the training data remains the more reliable choice; output-level methods are a useful complement, not a substitute.
+
+## References
+
+- Kelly, B., Malamud, S., Schwab, J., & Xu, T. A. (2026). [Scaling Point-in-Time Language Models: Enabling Economic Evaluation of Embeddings](https://arxiv.org/abs/2607.11889). NeurIPS 2026 Evaluations & Datasets Track.
+- Yan, Y., Tang, R., Gao, Z., Jiang, W., & Lu, Y. (2026). [DatedGPT: Preventing Lookahead Bias in Large Language Models with Time-Aware Pretraining](https://arxiv.org/abs/2603.11838). NeurIPS 2026 Workshop.
+- Zhang, Z., & Stadie, B. C. (2026). [TEMPO: Temporal Enforcement via Mode-Separated Policy Optimization for Trustworthy LLM Backtesting](https://arxiv.org/abs/2605.18843). NeurIPS 2026.
+- He, S., Lv, L., Manela, A., & Wu, J. (2025). [Chronologically Consistent Large Language Models](https://arxiv.org/abs/2502.21206).
+
+Figure notes: Figures 1, 3 and 5 are crops of a photo of the PIT poster; Figure 11 was drawn for this post from numbers reported in the PIT and DatedGPT papers ([script](https://github.com/YuxiaoDai/YuxiaoDai.github.io/blob/main/posts/2026-12-13-neurips-lookahead-bias/_scripts/make_fig11.py)); all other figures and tables are taken from the original papers.
