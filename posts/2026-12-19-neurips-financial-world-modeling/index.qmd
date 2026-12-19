@@ -5,6 +5,10 @@ author: "Yuxiao Dai"
 date: 2026-12-19
 categories: [evals, finance, representation-learning, paper-notes]
 image: fig09_forecast_vs_structure_rank.png
+open-graph:
+  image: social_card.png
+twitter-card:
+  image: social_card.png
 ---
 
 *中文版：[阅读中文版](zh.qmd)*

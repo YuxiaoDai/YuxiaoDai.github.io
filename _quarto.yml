@@ -6,6 +6,10 @@ website:
   title: "Yuxiao Dai"
   site-url: "https://yuxiaodai.github.io"
   description: "Notes and experiments on LLM evals and post-training."
+  open-graph: true
+  twitter-card:
+    card-style: summary_large_image
+    creator: "@anglxAI"
   navbar:
     right:
       - href: index.qmd
